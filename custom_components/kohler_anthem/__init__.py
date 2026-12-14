@@ -9,6 +9,7 @@ from datetime import timedelta
 from typing import Any
 
 import voluptuous as vol
+from pydantic import ValidationError
 
 from homeassistant.config_entries import ConfigEntry, SOURCE_IMPORT
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
@@ -29,6 +30,7 @@ from .const import (
     DOMAIN,
 )
 from kohler_anthem import KohlerAnthemClient, KohlerConfig
+from kohler_anthem.const import ENDPOINTS
 from kohler_anthem.exceptions import (
     AuthenticationError,
     InvalidCredentialsError,
@@ -96,6 +98,46 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate an old config entry to the current format."""
+    if entry.version > 2:
+        # Downgraded from a future version: refuse rather than guess
+        return False
+
+    if entry.version == 1:
+        # v1 stored the token's oid claim as customer_id; v2 calls it tenant_id
+        data = {**entry.data}
+        if "customer_id" in data and CONF_TENANT_ID not in data:
+            data[CONF_TENANT_ID] = data.pop("customer_id")
+        hass.config_entries.async_update_entry(entry, data=data, version=2)
+        _LOGGER.info("Migrated Kohler Anthem config entry to version 2")
+
+    return True
+
+
+def _drop_nulls(value: Any) -> Any:
+    """Remove null values so the library's field defaults apply.
+
+    Kohler's API now returns null for some fields (warmUp,
+    presetOrExperienceId, ioTActive) that kohler-anthem 0.3.0 types as
+    non-optional strings, so validation fails and the whole update is lost.
+    Every optional field in DeviceState defaults to None, so dropping a null
+    key never changes a value that was valid before.
+    """
+    if isinstance(value, dict):
+        return {k: _drop_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_drop_nulls(v) for v in value]
+    return value
+
+
+async def _get_device_state(client: KohlerAnthemClient, device_id: str) -> DeviceState:
+    """Fetch device state, tolerating null fields from the API."""
+    endpoint = ENDPOINTS["device_state"].format(device_id=device_id)
+    data = await client._request("GET", endpoint)
+    return DeviceState.from_response(_drop_nulls(data))
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Kohler Anthem from a config entry."""
     config = KohlerConfig(
@@ -114,9 +156,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await client.connect()
     except AuthenticationError as err:
         _LOGGER.error("Authentication failed (will trigger reauth): %s", err)
+        await client.close()
         raise ConfigEntryAuthFailed(str(err)) from err
     except KohlerAnthemError as err:
         _LOGGER.error("Failed to connect to Kohler API: %s", err)
+        await client.close()
         return False
 
     def _persist_rotated_refresh_token() -> None:
@@ -169,7 +213,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             states: dict[str, DeviceState] = {}
             for device in devices:
-                state = await client.get_device_state(device.device_id)
+                state = await _get_device_state(client, device.device_id)
                 states[device.device_id] = state
             # After any successful exchange that may have rotated the B2C
             # refresh_token, persist the latest value so an HA restart can
@@ -185,6 +229,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             ) from err
         except KohlerAnthemError as err:
             raise UpdateFailed(f"Error communicating with API: {err}") from err
+        except ValidationError as err:
+            raise UpdateFailed(f"Unexpected device state from API: {err}") from err
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -194,7 +240,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
     )
 
-    await coordinator.async_config_entry_first_refresh()
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except Exception:
+        # Setup is retried with a new client; close this one so its
+        # session isn't leaked (unclosed session / SSL shutdown timeout)
+        await client.close()
+        raise
 
     # Set up data storage first (needed by MQTT callback)
     hass.data.setdefault(DOMAIN, {})

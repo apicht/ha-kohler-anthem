@@ -57,7 +57,7 @@ STEP_REAUTH_DATA_SCHEMA = vol.Schema(
 class KohlerAnthemConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Kohler Anthem."""
 
-    VERSION = 1
+    VERSION = 2
     _reauth_entry: config_entries.ConfigEntry | None = None
 
     async def async_step_user(
